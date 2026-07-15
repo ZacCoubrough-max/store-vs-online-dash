@@ -465,7 +465,7 @@ footer.note{
     </div>
     <div class="chart-card">
       <div class="chart-title" id="oppChartTitle">Top opportunities</div>
-      <div class="chart-sub">By combined opportunity score, this week</div>
+      <div class="chart-sub">By combined opportunity score</div>
       <div class="chart-wrap"><canvas id="oppChart"></canvas></div>
     </div>
   </div>
@@ -478,6 +478,12 @@ footer.note{
       </div>
       <div class="panel-controls">
         <select class="filter-select" id="deptScope"><option value="FOOTWEAR">Footwear (all)</option><option value="ALL">All departments</option></select>
+        <select class="filter-select" id="windowScope">
+          <option value="1">This week only</option>
+          <option value="4" selected>Last 4 weeks</option>
+          <option value="8">Last 8 weeks</option>
+          <option value="ALL">All weeks</option>
+        </select>
         <select class="filter-select" id="brandFilter"><option value="">All brands</option></select>
         <select class="filter-select" id="minUnitsFilter">
           <option value="0">Min store units: any</option>
@@ -493,7 +499,7 @@ footer.note{
       <table class="data" id="dataTable">
         <thead><tr id="tableHeadRow"></tr></thead>
         <tbody id="tableBody"></tbody>
-        <tfoot><tr><td id="tableFootNote" colspan="8"></td></tr></tfoot>
+        <tfoot><tr><td id="tableFootNote" colspan="9"></td></tr></tfoot>
       </table>
     </div>
   </div>
@@ -519,7 +525,7 @@ footer.note{
 </div>
 
 <script>
-window.APP_STATE = { country:'MY', week:null, countryCache:{MY:null, SG:null}, currentData:null, activeTab:'franchise', sortKey:'score', sortDir:'desc', deptScope:'FOOTWEAR' };
+window.APP_STATE = { country:'MY', week:null, countryCache:{MY:null, SG:null}, currentData:null, activeTab:'franchise', sortKey:'score', sortDir:'desc', deptScope:'FOOTWEAR', windowWeeks:'4' };
 </script>
 <script>
 /* ===================== CONFIG ===================== */
@@ -813,6 +819,7 @@ function totalsFromSkus(skus) {
 }
 
 
+
 /* ===================== UI HELPERS ===================== */
 function escapeHtml(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -915,10 +922,54 @@ function ensureCountryLoaded(country, force) {
   });
 }
 
+/* ===================== TRAILING WINDOW ===================== */
+function computeWindowedData(country, endWeek, windowSize) {
+  const map = S.countryCache[country];
+  if (!map) return null;
+  const weeksSorted = weeksForCountry(country);
+  const idx = weeksSorted.indexOf(endWeek);
+  if (idx === -1) return null;
+
+  let weeksToUse;
+  if (windowSize === 'ALL') {
+    weeksToUse = weeksSorted.slice(0, idx + 1);
+  } else {
+    const n = Number(windowSize);
+    weeksToUse = weeksSorted.slice(Math.max(0, idx - n + 1), idx + 1);
+  }
+  if (weeksToUse.length === 1) return map.get(weeksToUse[0]);
+
+  const mergedSkus = mergeSkuListsAcrossWeeks(weeksToUse.map(w => map.get(w).skus));
+  return { skus: mergedSkus, franchises: rollupFranchisesFromSkus(mergedSkus), totals: totalsFromSkus(mergedSkus), weeksIncluded: weeksToUse };
+}
+
+function mergeSkuListsAcrossWeeks(skuArrays) {
+  const map = new Map();
+  for (const arr of skuArrays) {
+    for (const s of arr) {
+      if (!map.has(s.sku)) {
+        map.set(s.sku, {
+          sku: s.sku, franchise: s.franchise, brand: s.brand, department: s.department,
+          category: s.category, gender: s.gender, size: s.size, storeUnits: 0, onlineUnits: 0
+        });
+      }
+      const rec = map.get(s.sku);
+      rec.storeUnits += s.storeUnits;
+      rec.onlineUnits += s.onlineUnits;
+    }
+  }
+  return Array.from(map.values());
+}
+
+function windowLabel() {
+  if (S.windowWeeks === '1') return 'Wk ' + S.week;
+  if (S.windowWeeks === 'ALL') return 'all wks thru Wk ' + S.week;
+  return 'last ' + S.windowWeeks + ' wks thru Wk ' + S.week;
+}
+
 function loadSelectedWeek() {
   if (!S.week) { S.currentData = null; renderAll(); return; }
-  const map = S.countryCache[S.country];
-  S.currentData = map ? map.get(S.week) : null;
+  S.currentData = computeWindowedData(S.country, S.week, S.windowWeeks);
   renderAll();
 }
 
@@ -960,6 +1011,57 @@ function populateDeptScopeOptions() {
   sel.value = S.deptScope;
 }
 
+/* ===================== STREAKS ===================== */
+const MAX_STREAK_LOOKBACK = 12;
+
+function computeWeekTierMap(country, week, activeTab, deptScope, minStoreUnits) {
+  const map = S.countryCache[country];
+  const data = map ? map.get(week) : null;
+  if (!data) return new Map();
+  const cfg = COUNTRY_CFG[country];
+  const scopedSkus = data.skus.filter(s => matchesDeptScope(s.department, deptScope));
+  const items = activeTab === 'franchise' ? rollupFranchisesFromSkus(scopedSkus) : scopedSkus;
+  const scored = scoreItems(items, cfg.benchMid, minStoreUnits);
+  const tierMap = new Map();
+  scored.forEach(it => tierMap.set(itemKey(it), it.tier));
+  return tierMap;
+}
+
+function computeStreaks(country, endWeek, activeTab, deptScope, minStoreUnits) {
+  const weeksDesc = weeksForCountry(country).filter(w => w <= endWeek).sort((a, b) => b - a);
+  const lookback = weeksDesc.slice(0, MAX_STREAK_LOOKBACK);
+  const streaks = new Map();
+  let alive = null;
+  for (let i = 0; i < lookback.length; i++) {
+    const tierMap = computeWeekTierMap(country, lookback[i], activeTab, deptScope, minStoreUnits);
+    if (i === 0) {
+      alive = new Set();
+      tierMap.forEach((tier, key) => { if (tier === 'high') { alive.add(key); streaks.set(key, 1); } });
+    } else {
+      const stillAlive = new Set();
+      alive.forEach(key => {
+        if (tierMap.get(key) === 'high') {
+          streaks.set(key, streaks.get(key) + 1);
+          stillAlive.add(key);
+        }
+      });
+      alive = stillAlive;
+    }
+    if (alive.size === 0) break;
+  }
+  return streaks;
+}
+
+let streaksCache = { key: null, map: new Map() };
+function getStreaksForCurrentView() {
+  const minUnits = Number($('#minUnitsFilter').value || 0);
+  const key = [S.country, S.week, S.activeTab, S.deptScope, minUnits].join('|');
+  if (streaksCache.key === key) return streaksCache.map;
+  const map = computeStreaks(S.country, S.week, S.activeTab, S.deptScope, minUnits);
+  streaksCache = { key, map };
+  return map;
+}
+
 
 /* ===================== RENDER: KPIs ===================== */
 function renderKPIs() {
@@ -982,7 +1084,7 @@ function renderKPIs() {
 
   el.innerHTML = `
     <div class="kpi">
-      <div class="kpi-label">Total units — Wk ${S.week} · ${deptScopeLabel()}</div>
+      <div class="kpi-label">Total units — ${windowLabel()} · ${deptScopeLabel()}</div>
       <div class="kpi-value mono">${fmtInt(t.totalUnits)}</div>
       <div class="kpi-sub">${fmtInt(t.storeUnits)} store · ${fmtInt(t.onlineUnits)} online</div>
     </div>
@@ -1017,7 +1119,8 @@ const FRANCHISE_COLS = [
   { key: 'storeUnits', label: 'Store units', type: 'num' },
   { key: 'onlineUnits', label: 'Online units', type: 'num' },
   { key: 'onlineSharePct', label: 'Online share', type: 'share' },
-  { key: 'score', label: 'Opportunity', type: 'score' }
+  { key: 'score', label: 'Opportunity', type: 'score' },
+  { key: 'streak', label: 'Streak', type: 'streak' }
 ];
 const SKU_COLS = [
   { key: 'sku', label: 'SKU', type: 'mono' },
@@ -1027,7 +1130,8 @@ const SKU_COLS = [
   { key: 'storeUnits', label: 'Store units', type: 'num' },
   { key: 'onlineUnits', label: 'Online units', type: 'num' },
   { key: 'onlineSharePct', label: 'Online share', type: 'share' },
-  { key: 'score', label: 'Opportunity', type: 'score' }
+  { key: 'score', label: 'Opportunity', type: 'score' },
+  { key: 'streak', label: 'Streak', type: 'streak' }
 ];
 
 function getScoredList() {
@@ -1035,7 +1139,10 @@ function getScoredList() {
   const cfg = COUNTRY_CFG[S.country];
   const minUnits = Number($('#minUnitsFilter').value || 0);
   const raw = S.activeTab === 'franchise' ? getScopedFranchises() : getScopedSkus();
-  return scoreItems(raw, cfg.benchMid, minUnits);
+  const scored = scoreItems(raw, cfg.benchMid, minUnits);
+  const streaks = getStreaksForCurrentView();
+  scored.forEach(it => { it.streak = streaks.get(itemKey(it)) || 0; });
+  return scored;
 }
 
 function applyFiltersAndSort(list) {
@@ -1091,7 +1198,7 @@ function renderTable() {
   } else {
     body.innerHTML = filtered.map(it => rowHtml(it, cols)).join('');
   }
-  $('#tableFootNote').textContent = `Showing ${filtered.length} of ${scored.length} ${S.activeTab === 'franchise' ? 'franchises' : 'SKUs'}. Score ranks in-store units not yet converting online (needs ≥ ${$('#minUnitsFilter').value} store units to qualify).`;
+  $('#tableFootNote').textContent = `Showing ${filtered.length} of ${scored.length} ${S.activeTab === 'franchise' ? 'franchises' : 'SKUs'} — scored over ${windowLabel()} (needs ≥ ${$('#minUnitsFilter').value} store units to qualify). Streak = consecutive weeks scoring high.`;
 }
 
 function updateHighOppCount(n) {
@@ -1122,6 +1229,11 @@ function cellHtml(it, c) {
     case 'score': {
       if (!it.eligible) return `<td><span class="score-pill score-na">N/A</span></td>`;
       return `<td><span class="score-pill ${tierClass(it.tier)}">${it.score}</span></td>`;
+    }
+    case 'streak': {
+      const n = it.streak || 0;
+      if (n < 2) return `<td class="num" style="color:var(--muted);">—</td>`;
+      return `<td class="num" style="color:var(--yellow);">streak ${n}wk</td>`;
     }
     default:
       return `<td>${escapeHtml(v)}</td>`;
@@ -1177,7 +1289,7 @@ async function renderTrendChart() {
 
 function renderOppChart() {
   const title = $('#oppChartTitle');
-  title.textContent = (S.activeTab === 'franchise' ? 'Top franchise opportunities' : 'Top SKU opportunities') + ' — ' + deptScopeLabel();
+  title.textContent = (S.activeTab === 'franchise' ? 'Top franchise opportunities' : 'Top SKU opportunities') + ' — ' + deptScopeLabel() + ' · ' + windowLabel();
   const scored = getScoredList().filter(it => it.eligible).sort((a, b) => b.score - a.score).slice(0, 8);
   const labels = scored.map(it => S.activeTab === 'franchise' ? it.franchise : it.sku);
   const values = scored.map(it => it.score);
@@ -1254,7 +1366,7 @@ function wireStaticEvents() {
     if (!th) return;
     const key = th.dataset.key;
     if (S.sortKey === key) { S.sortDir = S.sortDir === 'asc' ? 'desc' : 'asc'; }
-    else { S.sortKey = key; S.sortDir = key === 'score' || key.includes('Units') || key === 'onlineSharePct' ? 'desc' : 'asc'; }
+    else { S.sortKey = key; S.sortDir = key === 'score' || key === 'streak' || key.includes('Units') || key === 'onlineSharePct' ? 'desc' : 'asc'; }
     renderTable();
   });
 
@@ -1262,6 +1374,10 @@ function wireStaticEvents() {
   $('#deptScope').addEventListener('change', (e) => {
     S.deptScope = e.target.value;
     renderKPIs(); populateBrandFilter(); renderTable(); renderOppChart(); renderTrendChart();
+  });
+  $('#windowScope').addEventListener('change', (e) => {
+    S.windowWeeks = e.target.value;
+    loadSelectedWeek();
   });
   $('#brandFilter').addEventListener('change', renderTable);
   $('#minUnitsFilter').addEventListener('change', () => { renderTable(); renderOppChart(); });
@@ -1331,13 +1447,13 @@ function buildEmailHtml() {
   const badgeText = share < cfg.benchLow ? 'Under target' : share > cfg.benchHigh ? 'Above target' : 'In target';
 
   return `<!DOCTYPE html>
-<html><head><meta charset="UTF-8"><title>Week ${S.week} — ${cfg.name} channel split</title></head>
+<html><head><meta charset="UTF-8"><title>${windowLabel()} — ${cfg.name} channel split</title></head>
 <body style="margin:0;padding:0;background:#F5F4EF;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F5F4EF;padding:24px 0;">
 <tr><td align="center">
 <table role="presentation" width="640" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:8px;overflow:hidden;border:1px solid #DEDBD2;">
   <tr><td style="background:#0A0A0B;padding:20px 26px;border-bottom:3px solid #FFD400;">
-    <span style="font-family:Arial,sans-serif;color:#ffffff;font-size:20px;font-weight:bold;">Week ${S.week} — ${cfg.name} Channel Split</span><br>
+    <span style="font-family:Arial,sans-serif;color:#ffffff;font-size:20px;font-weight:bold;">${windowLabel()} — ${cfg.name} Channel Split</span><br>
     <span style="font-family:Arial,sans-serif;color:#B9BEC4;font-size:12.5px;">Online vs in-store opportunity summary — ${cfg.stores} stores · ${deptScopeLabel()} focus</span>
   </td></tr>
   <tr><td style="padding:22px 26px 6px;">
@@ -1395,7 +1511,7 @@ function buildEmailHtml() {
     <ul style="margin:0;padding-left:18px;">${bullets}</ul>
   </td></tr>
   <tr><td style="padding:14px 26px;background:#F7F6F1;border-top:1px solid #E5E2D8;">
-    <span style="font-family:Arial,sans-serif;font-size:11px;color:#6B7178;">Generated from Week ${S.week} data · units-sold based · returns excluded · opportunity score ranks in-store units not yet converting online, scaled by the gap to the ${cfg.benchMid}% online-share target</span>
+    <span style="font-family:Arial,sans-serif;font-size:11px;color:#6B7178;">Generated from ${windowLabel()} · units-sold based · returns excluded · opportunity score ranks in-store units not yet converting online, scaled by the gap to the ${cfg.benchMid}% online-share target</span>
   </td></tr>
 </table>
 </td></tr>
